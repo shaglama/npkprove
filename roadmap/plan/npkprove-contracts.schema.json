@@ -1,0 +1,252 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nitpick.dev/schemas/npkprove-contracts.schema.json",
+  "title": "NPKProve Contracts Schema v1",
+  "$defs": {
+    "ObKind": {
+      "type": "string",
+      "enum": [
+        "DivZero",
+        "DivMin",
+        "Overflow",
+        "Bounds",
+        "CastRange",
+        "Exhaustive",
+        "Requires",
+        "Ensures",
+        "Invariant",
+        "Limit",
+        "LimitSubsume",
+        "Terminate",
+        "StackDepth",
+        "ErrExit",
+        "FailsafePost",
+        "Prove",
+        "AssertStatic",
+        "LoopStep",
+        "ShiftRange",
+        "Disjoint",
+        "FloorSpec",
+        "FloorModel"
+      ]
+    },
+    "SmtLogic": {
+      "type": "string",
+      "enum": [
+        "QfLia",
+        "QfNia",
+        "QfUflia",
+        "QfUfnia",
+        "QfBv",
+        "QfAbv",
+        "QfUfbv",
+        "QfFp",
+        "AllLogic"
+      ]
+    },
+    "SolverVerdict": {
+      "type": "string",
+      "enum": [
+        "Unsat",
+        "Sat",
+        "Unknown"
+      ]
+    },
+    "CertFormat": {
+      "type": "string",
+      "enum": [
+        "LratText",
+        "LratBinary",
+        "AletheNpk",
+        "NleanStub"
+      ]
+    },
+    "DiagSeverity": {
+      "type": "string",
+      "enum": [
+        "Note",
+        "Warning",
+        "Error",
+        "Fatal"
+      ]
+    },
+    "ArbiterReportV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "npkproveVersion",
+        "remoteRepo",
+        "obligationsDir",
+        "totalQueries",
+        "kernelCertifiedUnsat",
+        "astAuditedSat",
+        "soundnessDisagreements",
+        "exitCode",
+        "rows"
+      ],
+      "properties": {
+        "npkproveVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "remoteRepo": {
+          "type": "string",
+          "const": "https://github.com/shaglama/npkprove"
+        },
+        "obligationsDir": {
+          "type": "string",
+          "minLength": 1
+        },
+        "totalQueries": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "kernelCertifiedUnsat": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "astAuditedSat": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "soundnessDisagreements": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "exitCode": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "rowIdx",
+              "kind",
+              "logic",
+              "npkVerdict",
+              "z3Verdict",
+              "certFormat",
+              "ticksUsed"
+            ],
+            "properties": {
+              "rowIdx": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "kind": {
+                "$ref": "#/$defs/ObKind"
+              },
+              "logic": {
+                "$ref": "#/$defs/SmtLogic"
+              },
+              "npkVerdict": {
+                "$ref": "#/$defs/SolverVerdict"
+              },
+              "z3Verdict": {
+                "$ref": "#/$defs/SolverVerdict"
+              },
+              "certFormat": {
+                "$ref": "#/$defs/CertFormat"
+              },
+              "ticksUsed": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    "WorkspaceConfigV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project",
+        "repository",
+        "toolchain",
+        "solver"
+      ],
+      "properties": {
+        "project": {
+          "type": "string",
+          "const": "npkprove"
+        },
+        "repository": {
+          "type": "string",
+          "const": "https://github.com/shaglama/npkprove"
+        },
+        "toolchain": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "llvm",
+            "primary_triple",
+            "datalayout",
+            "z3_arbiter"
+          ],
+          "properties": {
+            "llvm": {
+              "type": "string",
+              "const": "20.1.8"
+            },
+            "primary_triple": {
+              "type": "string",
+              "const": "x86_64-unknown-linux-gnu"
+            },
+            "datalayout": {
+              "type": "string",
+              "minLength": 10
+            },
+            "z3_arbiter": {
+              "type": "string",
+              "const": "4.16.0"
+            }
+          }
+        },
+        "solver": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "zero_float_core",
+            "mandatory_kernel_check",
+            "mandatory_ast_model_audit",
+            "canonicalize_dag",
+            "default_max_ticks",
+            "bv_cegar_min_width"
+          ],
+          "properties": {
+            "zero_float_core": {
+              "type": "boolean",
+              "const": true
+            },
+            "mandatory_kernel_check": {
+              "type": "boolean",
+              "const": true
+            },
+            "mandatory_ast_model_audit": {
+              "type": "boolean",
+              "const": true
+            },
+            "canonicalize_dag": {
+              "type": "boolean"
+            },
+            "default_max_ticks": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 1000000000
+            },
+            "bv_cegar_min_width": {
+              "type": "integer",
+              "minimum": 16,
+              "maximum": 128
+            }
+          }
+        }
+      }
+    }
+  }
+}

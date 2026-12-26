@@ -1,0 +1,18 @@
+# Canonical Workspace & Determinism Configuration for NPKProve
+[workspace_config]
+project = "npkprove"
+repository = "https://github.com/shaglama/npkprove"
+
+[workspace_config.toolchain]
+llvm = "20.1.8"
+primary_triple = "x86_64-unknown-linux-gnu"
+datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+z3_arbiter = "4.16.0"
+
+[workspace_config.solver]
+zero_float_core = true
+mandatory_kernel_check = true
+mandatory_ast_model_audit = true
+canonicalize_dag = true
+default_max_ticks = 20000000
+bv_cegar_min_width = 33
