@@ -1,59 +1,77 @@
-# Spec 04 — Beyond Z3, ESBMC & Lean: Native BMC, `k`-Induction, NIKOS-Seeded IC3/PDR, LLVM 20 `equiv` & `nlean-bridge`
+# 04 — Later Engines: Bounded Checking, Induction, PDR, LLVM Refinement & a Proof Assistant
 
-## 1. Why an Integrated Engine Outperforms Disconnected External Tools
+This is Stage 6. None of it is in the first two releases, none of it is needed by Nitpick's `npkg`, and each engine can be built or left out by itself. What's here is the logic that each must have, since a wrong query proves false things quickly. Before one is started, its input language gets a document of its own (§2, §4.1).
 
-In conventional C++/Rust verification stacks, the SMT solver (Z3/Bitwuzla), the software model checker (ESBMC/CBMC/Kani), the abstract interpreter (IKOS/Astrée), the IR translation validator (Alive2), and the interactive theorem prover (Lean 4) live in **five separate codebases** communicating over brittle ASCII pipes or unverified FFI layers.
+## 1. Systems and their answers
 
-Because `NPKProve` owns the Term DAG (`PORT-05`), the `DPLL(T)` Incremental Orchestrator (`PORT-13`), and the Trusted Proof Kernel (`PORT-04`) natively in Nitpick, it exposes four higher-level engines that share arenas, incremental solver frames, and proof certificates directly in memory.
+A system is a set of states, a condition `Init(s)`, a relation `T(s, s')` and a property `P(s)`.
 
-## 2. `npkprove bmc` — Object-Offset Memory + 3-Step `k`-Induction (`src/bmc/*`, `PORT-14`)
+**Every state has a next state.** A state in which the program has ended, or has failed, gets a step to itself. Without that, a program that fails before its first step would have no path of length 1, and every question about paths of length 1 would be refuted.
 
-### 2.1 Capability-Aware `(MemObjId, offset)` Symbolic Memory (`src/bmc/mem_obj_model.npk`)
-Following CBMC/Kani ([arXiv:2302.02384](https://arxiv.org/html/2302.02384v1)) and Nitpick's `--extra-picky=no-wildx` capability model:
-- Every pointer is encoded as a 128-bit pair `Ptr = (obj_id: MemObjId, offset: int64)` (`obj_id = 0` is `NULL`; stack allocations, fixed slices `T[]`, and `wild` arena allocations receive distinct static/dynamic `MemObjId`s).
-- Three per-object metadata maps (`obj_alive: Array(MemObjId, Bool)`, `obj_size: Array(MemObjId, Int)`, `obj_align: Array(MemObjId, Int)`) turn memory safety checks into trivial linear inequalities:
-  - **Use-After-Free / Double-Free**: `assert(obj_alive[p.obj_id])` on dereference or `dalloc(p)`.
-  - **Spatial Bounds**: `assert(0 <= p.offset && p.offset + access_bytes <= obj_size[p.obj_id])`.
-  - **Disjoint Aliasing Optimization**: Unlike C—where any `char*` can alias any heap object—Nitpick's `no-wildx` capability rules and typed slice headers partition memory into **statically non-aliasing per-type `Array(Offset, Val)` functional maps**, eliminating `80%+` of `ROW2` pointer-aliasing case splits that choke ESBMC/CBMC!
+| Answer | What's needed |
+| :--- | :--- |
+| `unsafe`, with a trace | `Base(k)` is `sat`, and the trace was replayed by a small interpreter of the input |
+| `safe up to k` | `Base(k)` refuted, proof checked. Says nothing about longer runs. |
+| `safe` | `Base(k)` refuted **and** (`Done(k)` or `Step(k)` refuted), with all proofs checked |
+| `unknown` | everything else |
 
-### 2.2 ESBMC-Grade 3-Step `k`-Induction (`src/bmc/kinduction.npk`)
-Following Gadelha, Ismail & Cordeiro ([TACAS'19](https://ssvlab.github.io/lucasccordeiro/papers/tacas2019_2.pdf), [2026 Survey](https://arxiv.org/html/2605.26169v2)), `npkprove bmc --kinduction` alternates incremental `k = 1, 2, ...` queries inside a single incremental `DPLL(T)` session:
-1. **Base Case `B(k)`**: `Init(s_0) /\ T(s_0, s_1) /\ ... /\ T(s_{k-1}, s_k) /\ (not P(s_0) \/ ... \/ not P(s_k))`.
-   - If `SAT` -> **True Counterexample Trace** (`s_0 -> ... -> s_k`) printed with concrete `.npk` / LLVM IR source values!
-2. **Forward Termination Condition `F(k)`**: `Init(s_0) /\ T(s_0, s_1) /\ ... /\ T(s_{k-1}, s_k) /\ LoopActive(s_k)`.
-   - If `UNSAT` -> Loop has finitely unwound across all reachable paths; program is **CERTIFIED SAFE**!
-3. **Inductive Step `S(k)`**: `Havoc(mod_set(s_0)) /\ P(s_0) /\ T(s_0, s_1) /\ ... /\ P(s_{k-1}) /\ T(s_{k-1}, s_k) /\ not P(s_k)`.
-   - If `UNSAT` -> Property `P` is `k`-inductive; program is **CERTIFIED SAFE FOR UNBOUNDED ITERATIONS** (certified by `npkprove-kernel`!).
+- `Base(k)`: `Init(s0)`, `T` from s0 to sk, and not `P` in **one of s0 to sk**. k begins at 0.
+- `Done(k)`: `Init(s0)`, `T` from s0 to sk, and sk isn't an end state.
+- `Step(k)`: any s0, `T` from s0 to s(k+1), `P` in s0 to sk, not `P` in s(k+1).
 
-## 3. NIKOS-Seeded IC3 / PDR with Complete PLDI'24 MBP (`src/bmc/nikos_seed.npk` & `pdr_mbp.npk`)
+`Step` alone proves nothing: a property may keep itself up and be false at the start.
 
-Plain `k`-induction fails when a loop invariant `P` is safe but not inductive without an auxiliary state invariant (e.g., `0 <= head <= cap`). `NPKProve` solves this with two breakthroughs:
-1. **Direct NIKOS Invariant Seeding (`--nikos-db=<ikos.db>` or inline octagonal pre-pass)**:
-   - Reads NIKOS's `var-pack-dbm-congruence` / APRON interval and octagonal invariants (`+-x +- y <= c`, `x === r (mod m)`), verifies in 1 `DPLL(T)` query that each candidate `I_j` satisfies `Init => I_j` and `I_j /\ T => I_j'`, and injects all verified `I_j` directly into both `S(k)` and IC3 Frame `F_1`! Loops that take ESBMC/Spacer minutes to rediscover from scratch discharge at `k = 1` in milliseconds.
-2. **IC3 / PDR over Linear & BV CHCs with Tsukada-Unno (`PLDI'24`) Complete MBP**:
-   - Maintains monotonic over-approximating frames `Init = F_0 => F_1 => ... => F_N` (sets of learned inductive cubes/clauses) and a priority queue of backward proof obligations `(cube m, level i)`.
-   - When `F_{i-1} /\ m_pre /\ T => not m'` is `UNSAT`, extracts a **generalized inductive lemma** directly from the **Farkas interpolant + minimal `LRAT` unsat core**!
-   - When `SAT` (predecessor exists), generalizes the predecessor state into a cube `m_pre` over `s` by projecting away local transition variables `v_aux`. **Crucial Fix over Z3 Spacer**: Implements Tsukada & Unno's ([PLDI'24](https://www.riec.tohoku.ac.jp/~unno/papers/pldi2024.pdf)) **divisibility-preserving LIA Model-Based Projection (`MBP`)** (tracking exact LCM congruence witnesses alongside tight lower/upper bounds) so `NPKProve`'s CHC engine never suffers Spacer's documented refutational-completeness bug!
+**Known answers:** a system that fails in its first state: `unsafe` at k = 0. A counter from 0 to 3 that stops, with `x <= 3`: `safe` by `Done(3)`, or by `Step(0)`. A property that's inductive and false at the start: `unsafe`. Besides, 1,000 random systems with up to 256 states, whose reachable states are listed one by one.
 
-## 4. `npkprove equiv` — LLVM 20 IR Alive2-Grade Translation Validation (`src/equiv/*`, `PORT-15`)
+## 2. Memory
 
-Modeled on Lopes et al. ([Alive2 PLDI'21](https://users.cs.utah.edu/~regehr/alive2-pldi21.pdf)) and tailored to Nitpick's pinned LLVM `20.1.8` IR (`npkc` `-O0` vs `opt -O2`, and `npkcee` C11 lowering):
-- **Two-Channel Poison Domain**: Every SSA scalar/vector register `r` of bit-width `W` lowers to `(val: BitVec(W), non_poison: Bool)` (or per-lane `non_poison` vector):
-  - `add nsw a, b` -> `val = bvadd(a.val, b.val)`, `non_poison = a.non_poison /\ b.non_poison /\ not signed_add_overflow(a.val, b.val)`.
-  - `shl a, b` -> `non_poison = a.non_poison /\ b.non_poison /\ bvult(b.val, W)`.
-  - `sdiv exact a, b` -> immediate UB (`src_ub = true`) if `b.val == 0 \/ not b.non_poison \/ (a.val == INT_MIN /\ b.val == -1)`, and `poison` if `srem(a.val, b.val) != 0`.
-  - `freeze x` -> if `x.non_poison` then `(x.val, true)` else `(fresh_undef_witness_k, true)`.
-- **Refinement Query (`src >= tgt`, UNSAT iff Valid Optimization)**:
-  - Asserts `not src_ub` and checks whether there exists any input state (and target `undef` choice) such that:
-    1. `tgt_ub` triggers (`tgt` introduces new immediate Undefined Behavior); OR
-    2. `src_ret.non_poison /\ not tgt_ret.non_poison` (`tgt` is more poisonous than `src`); OR
-    3. `src_ret.non_poison /\ tgt_ret.non_poison /\ (src_ret.val != tgt_ret.val)` (value mismatch); OR
-    4. Final observable memory states `Mem_src` and `Mem_tgt` diverge on any live non-local `(MemObjId, offset)`.
+Before this can start, a document says which LLVM instructions are read, and refuses the rest by name. The model:
 
-## 5. `npkprove nlean-bridge` — Streaming Zero-Blowup Tactic Engine for `nlean` (`src/nlean/*`, `PORT-16`)
+- A pointer is an object's number and an offset, a whole number. Address arithmetic of the machine is modelled with its width, so that wrapping is seen.
+- An object has a size, an alignment, a state (alive, freed, never made) and its **own** bytes. A freed number isn't given out again.
+- An access is good if the object is alive, not null, `0 <= offset` and `offset + size <= object's size`, and the alignment fits. Freeing needs offset 0, an object from that allocator, alive.
+- Two pointers with different types may name the same bytes in LLVM's language. Splitting memory by type is allowed only where Nitpick's rules are shown to forbid it, with a reference to the rule, and never for C.
+- Threads, `asm` and calls to unknown functions: `unknown`.
 
-Designed specifically to support Nitpick's `nlean` proof assistant while avoiding Lean 4's two biggest 2026 bottlenecks ([`LRAT-Catcher` arXiv:2607.00815](https://arxiv.org/html/2607.00815v1) `36.6 GB` macro blowup and [`arXiv:2612.19369`](https://arxiv.org/html/2612.19369v1) C++ FFI TCB gap):
-- **Compact Binary Wire Envelope**:
-  - `nlean` serializes a goal's normalized AIG (`@[decide_bv]`) or linear integer inequality system (`@[omega_npk]`) as a flat binary frame (`magic = "NLNPK001"`, term table, goal root).
-  - `npkprove nlean-bridge` solves the goal, runs its 2-pass backward cone trimmer (`WP-05`) to prune `60%–85%` of intermediate learned clauses, and returns a **flat binary byte-array certificate** (`CertFormat.LratBinary` or `CertFormat.AletheNpk`) plus optional `.nlean` reflection invocation stub (`CertFormat.NleanStub`).
-- **Reflected Byte-Array Verification**: Because `npkprove-kernel` is itself pure, loop-bounded Nitpick (`< 1,500` LOC), `nlean`'s kernel checks the raw `uint8[]` certificate slice directly via computational reflection in `O(|trimmed_clauses|)` memory—never allocating syntax AST nodes per resolution step!
+Invariants from NIKOS may be used as guesses. Each is proved like any other (`Init` gives it, `T` keeps it) before it helps.
+
+## 3. PDR
+
+Frames F0 = `Init`, F1, F2, … each a set of clauses, each true in all states reached in that many steps.
+
+**To exclude a cube `m` from frame i** (i >= 1), two questions must be refuted:
+1. `Init(s)` and `m(s)`;
+2. `F(i-1)(s)` and not `m(s)` and `T(s, s')` and `m(s')`.
+
+The second has `m` itself after the step. (With "not m" after the step, the question would be satisfiable just when the cube has no predecessor.) If it's `sat`, the state found is a predecessor, and is excluded from frame i − 1 first; at frame 0 it's the start of a counterexample.
+
+A cube may be made larger by dropping parts, if both questions stay refuted. The parts to drop are guessed from the assertions that the proof used.
+
+**The end:** two frames with the same clauses. Then the invariant `I` is that frame, and it counts only after three separate refutations with checked proofs: `Init` and not `I`; `I(s)`, `T(s, s')`, not `I(s')`; `I` and not `P`. How `I` was found then doesn't matter.
+
+Over integers PDR may run forever, whatever projection it uses. The projection for linear integers keeps the conditions on divisibility; what's proved about it in the literature is for its own procedure, and no promise is taken from it.
+
+## 4. Refinement of LLVM functions (`equiv`)
+
+### 4.1 What's read
+
+First: functions without loops, calls and memory, over integers up to 64 bits and vectors of them; `add sub mul` with `nsw nuw`, `udiv sdiv urem srem` with `exact`, shifts, `and or xor`, `icmp`, `select`, `trunc zext sext`, `freeze`, `phi` and `br` without cycles. **An `undef` in the text or an argument that may be `undef` is refused**; arguments may be `poison`. The rest is refused by name. Loops and memory come later or never.
+
+### 4.2 The question
+
+A value is a number and a mark `poison`. A run has a mark `ub`. `freeze` of a value that isn't poison is that value. `freeze` of poison is **one choice** for that instruction in that run: every use of its result sees the same number.
+
+The target is good if for every input **and every choice of the target there is a choice of the source** such that: the source has `ub`; or neither has `ub`, and the source's result is poison, or both aren't poison and equal.
+
+So a wrong target is: an input and target choices, such that **for all** source choices this fails. The source's choices stand under "for all". If they were free beside the target's, the function `freeze(poison)` compared with itself would be called wrong, since the solver would pick two different numbers.
+
+- If the source has no `freeze` of a value that may be poison, there's nothing to choose, and it's a question without quantifiers.
+- Otherwise up to 8 bits of choices are written out one by one, and beyond that the answer is `unknown`.
+
+**Known answers:** each function against itself, `freeze(poison)` among them: good. `freeze(poison)` to `0`: good. `0` to `freeze(poison)`: wrong. `add nsw x, 1 > x` to `true`: good; without `nsw`: wrong. `shl x, 32` for 32 bits: poison. `x sdiv -1` for the least value: `ub`. Then LLVM's own tests of InstCombine that Alive2 judged, at the pinned version of both.
+
+## 5. A bridge to a proof assistant
+
+A solver's answer in a proof assistant is worth something if the assistant's own kernel is convinced. That needs: the statement in the assistant's language; a function there that checks `npkp-1`; and **a theorem, proved there, that this function's yes makes the statement true**. That Nitpick's compiler accepts the checker's code, and NIKOS too, says that the code doesn't fault, and nothing about what it accepts.
+
+`nlean` isn't described in a document that this plan could read: no syntax, kernel or format. So this part has no work packages that can be judged, and `WP-49` is a place for them (doc 06 §5). Until then an existing assistant can serve: the rules of doc 01 §4 can be stated and proved in Lean 4 as they stand, and that's the first thing to do for the second claim of doc 00 §2.2.

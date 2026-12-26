@@ -13,6 +13,6 @@ z3_arbiter = "4.16.0"
 zero_float_core = true
 mandatory_kernel_check = true
 mandatory_ast_model_audit = true
-canonicalize_dag = true
+canonicalize_dag = false
 default_max_ticks = 20000000
 bv_cegar_min_width = 33

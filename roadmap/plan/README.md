@@ -1,50 +1,36 @@
-# `NPKProve` — Certified SMT Solver, Proof Kernel & Model Checker in Nitpick
+# `npkprove` — SMT Solver with Checked Proofs, Written in Nitpick (`Master Blueprint`)
 
-- **Upstream Repository**: `https://github.com/shaglama/npkprove` (live initial seed commit `a5919cce9028af614895d910714d6ef502ca0e2f`, `Apache-2.0` license)
-- **Implementation Language**: 100% `--extra-picky=no-wildx` Nitpick (`.npk`), static zero-libc ELF binaries (`npkprove` + `npkprove-kernel`) linked solely against `npkrt.o`
-- **Toolchain Baseline**: LLVM `20.1.8` (`x86_64-unknown-linux-gnu`), Z3 `4.16.0` (shadow arbiter during Stages 1–5; retired as a required dependency at Stage 6)
-- **Architectural Mandate**: `safety > correctness > performance > all else` — **zero floating-point heuristics in the solver core**, **zero uncertified `unsat` verdicts**, and **zero unchecked `sat` models**
+- **Repository**: `https://github.com/shaglama/npkprove`, Apache-2.0
+- **Language**: `--extra-picky=no-wildx` Nitpick (`.npk`), two static programs without libc: `npkprove` and `npkprove-kernel`
+- **Toolchain**: LLVM `20.1.8` (`x86_64-unknown-linux-gnu`); Z3 `4.16.0` for comparison
+- **Order of values**: `safety > correctness > performance > all else`
 
-## Mission & Strategic Role in the Nitpick Ecosystem
+Nitpick's compiler writes questions about programs, such as "can this sum overflow?", and Z3 answers them. Where Z3 says that it can't, the verified build leaves out the run-time check. So a wrong answer there takes out a check that was needed, and today nobody looks over Z3's shoulder.
 
-Today, the Nitpick compiler (`npkc`) and package verifier (`npkg verify`) rely on an external C++ Z3 `4.16.0` binary (`sha256: 9a1657b3...`) to discharge `10,465` compiler proof obligations (`nitpick.obligations`) and `408` runtime floor obligations (`runtime/npkrt.obligations`), while `nlean` (Nitpick's native Lean variant) requires high-speed, kernel-checkable decision procedures for bit-vectors and linear integer arithmetic.
+**`npkprove` is a second opinion with evidence.** To each question it answers
 
-`NPKProve` is engineered along a deliberate three-horizon trajectory:
-1. **Immediate Horizon — Independent Third Set of Eyes (`npkprove arbiter` & `npkprove-kernel`)**: Runs in lockstep shadow mode alongside Z3 `4.16.0` on every `npkc --obligations` directory. Unlike Z3—which acts as a monolithic 600k-LOC C++ oracle—`NPKProve` pairs an aggressive solver (`npkprove`) with a tiny, loop-bounded, NIKOS-verified proof checker (`npkprove-kernel`, `< 1,500` LOC) that independently verifies every `unsat` proof certificate (binary `LRAT` + exact rational Farkas combinations + EUF congruence chains + bit-blast rules) and evaluates every `sat` counterexample against the **unrewritten** input AST.
-2. **Mid-Term Horizon — Native `nlean` Tactic Engine & Compiler-Co-Designed Verifier (`bmc` / `equiv`)**: Supplies streaming `O(|clauses|)` `LRAT` + arithmetic certificates directly to `nlean` (eliminating Lean 4 `lrat_proof`'s multi-gigabyte syntax-tree blowup), adds `k`-induction + NIKOS-seeded IC3/PDR bounded/unbounded model checking (`npkprove bmc`), and brings Alive2-grade LLVM 20 poison/undef translation validation (`npkprove equiv`) to `npkc` and `npkcee`.
-3. **Long-Term Horizon — Full Z3 Replacement (Zero Non-LLVM Dependencies)**: Implements a 100% drop-in `-smt2` / `-version` P-7 protocol frontend plus a faster binary obligation protocol (`npkprove nitpick`), retiring Z3 so the entire Nitpick toolchain (`npkc`, `npkcee`, `npkasm`, `npkld`, `npkmake`, `nlean`, `npkprove`) relies on **nothing outside LLVM** (and eventually self-links via `npkasm` + `npkld`).
+- `unsat`, with a proof that a small separate program has checked against the question's own file; or
+- `sat`, with an assignment that was tried on the question as it was read; or
+- `unknown`.
 
-## Seven Unified CLI Subcommands (`npkprove`)
+Its answers are compared with Z3's, row by row. The first release does this for the integer questions, which are 98% of those that Nitpick asks. Bits and floats follow. Whether Nitpick should one day run `npkprove` beside Z3 or instead of it is for Nitpick's owners to decide, with the report that this plan ends in (doc 05, rung 6).
 
-| Mode / Invocation | Purpose & Protocol Contract |
+## 1. Blueprint Manifest & Reading Order
+
+| File | Scope & Engineering Purpose |
 | :--- | :--- |
-| `npkprove [opts] -smt2 <file.smt2>` | **100% Drop-In Z3 P-7 Replacement**: Accepts `npkg verify`'s exact flags (`-version`, `smt.random_seed=0`, `sat.random_seed=0`, `rlimit=<N>`, `lp.dio=false`, `-smt2`), printing strictly `N` verdict lines (`unsat` / `sat` / `unknown`) plus `--explain` `(get-model)` / `(get-unsat-core)` / `(get-info :reason-unknown)`. |
-| `npkprove nitpick <obls_dir>` | **Direct Nitpick Obligation Engine**: Parses `index.txt` + `rows.txt` + `NNNN.smt2` / `NNNN.t2.smt2` directly in batches, sharing module symbol tables across obligations and mapping `sat` counterexamples + minimal `:named` cores back to `.npk` line/column repair suggestions. |
-| `npkprove arbiter <obls_dir> --z3=<bin>` | **Differential Shadow Arbiter**: Runs `npkprove` (with mandatory `npkprove-kernel` check) and Z3 `4.16.0` side-by-side, flagging any `sat`/`unsat` divergence (`EXIT_DEFECT = 3`), automatically delta-minimizing divergent queries, and logging tick vs Z3 `rlimit` telemetry. |
-| `npkprove check-proof <formula> <cert>` | **Standalone Kernel Audit** (also built as standalone static binary `npkprove-kernel`): Verifies binary/text `LRAT` and `Alethe-NPK` (`LRAT` + Farkas + EUF + BitBlast) certificates in `O(|F|)` memory with zero search heuristics. |
-| `npkprove bmc <target.ll\|.npk> [--k=N] [--kinduction] [--pdr]` | **Bounded & Unbounded Model Checker**: SSA unwinding + CBMC/Kani `(MemObjId, offset)` capability memory model + ESBMC 3-step `k`-induction + NIKOS-seeded IC3/PDR CHC engine with Tsukada-Unno PLDI'24 sound Model-Based Projection. |
-| `npkprove equiv <src.ll> <tgt.ll> [--fn=sym]` | **LLVM 20 Alive2-Grade Translation Validator**: Proves `(value, poison_mask)` + `undef`/`freeze` + memory refinement between unoptimized (`-O0`) and optimized (`-O2`) LLVM 20 IR emitted by `npkc` and `npkcee`. |
-| `npkprove nlean-bridge [--stdio\|--batch]` | **Certified `nlean` Decision Procedure**: Discharges bit-vector (`bv_decide`) and linear arithmetic (`omega_npk`) goals from `nlean`, streaming compact binary `LRAT` + Farkas certificates without syntax-tree blowup. |
+| [`00-ARCHITECTURE-LANDSCAPE-AND-NITPICK-AUDIT.md`](./00-ARCHITECTURE-LANDSCAPE-AND-NITPICK-AUDIT.md) | What Nitpick asks, counted; the files and the protocol; goals, rules, what's trusted; the **16 ports**. |
+| [`01-CDCL-SAT-CORE-AND-LRAT-KERNEL-SPEC.md`](./01-CDCL-SAT-CORE-AND-LRAT-KERNEL-SPEC.md) | The search over Booleans, and **the proof format with the meaning of each step**. |
+| [`02-ARITHMETIC-LIA-NIA-EUF-AND-NITPICK-BRIDGE-SPEC.md`](./02-ARITHMETIC-LIA-NIA-EUF-AND-NITPICK-BRIDGE-SPEC.md) | Exact numbers, functions, integers, products, and the comparison with a manifest. |
+| [`03-BITWUZLA-GRADE-QFBV-ARRAYS-FP-AND-QUANTIFIERS-SPEC.md`](./03-BITWUZLA-GRADE-QFBV-ARRAYS-FP-AND-QUANTIFIERS-SPEC.md) | Terms; then bits, their link to integers, floats, arrays, quantifiers. |
+| [`04-BEYOND-Z3-ESBMC-LEAN-BMC-KINDUCTION-PDR-ALIVE2-SPEC.md`](./04-BEYOND-Z3-ESBMC-LEAN-BMC-KINDUCTION-PDR-ALIVE2-SPEC.md) | Later engines, and the exact questions that each must ask. |
+| [`05-VERIFICATION-ORACLES-AND-6-RUNG-TROPHY-LADDER.md`](./05-VERIFICATION-ORACLES-AND-6-RUNG-TROPHY-LADDER.md) | Where right answers come from, what's due for each class of question, and the **6-rung ladder**. |
+| [`06-MASTER-GRANULAR-EXECUTION-PLAN.md`](./06-MASTER-GRANULAR-EXECUTION-PLAN.md) | Stages, **59 work packages**, 40 gates with their answers, who waits for whom, and the open points. |
+| [`npkprove-contracts.schema.json`](./npkprove-contracts.schema.json) | JSON Schema (2020-12) with three entry points: `ArbiterReportV1`, `CheckReportV1` and `WorkspaceConfigV1`. |
+| [`npkprove-workspace.toml`](./npkprove-workspace.toml) | Reference TOML 1.0 configuration. |
 
-## Complete Blueprint Directory Contents
+The file names are those of the first text of this plan and say more than the documents now do.
 
-| File | Role in the `NPKProve` Engineering Suite |
-| :--- | :--- |
-| `00-ARCHITECTURE-LANDSCAPE-AND-NITPICK-AUDIT.md` | 2020–2026 research synthesis, empirical audit of `10,465` `nitpick.obligations` + `408` `npkrt.obligations` rows, 8 ways `NPKProve` outperforms Z3/Lean/ESBMC/Alive2, compiler stress matrix, and `16` frozen `PORT-*` contracts. |
-| `01-CDCL-SAT-CORE-AND-LRAT-KERNEL-SPEC.md` | Zero-float CDCL SAT core (`Q32.32` EMAs, Luby, EVSIDS+VMTF, Target Phases, `1-UIP`+`OTFS`, `LSCB`, 3-tier clauses, vivification, `BVE`, `constrain()`) and `<1,500`-LOC streaming `LRAT` kernel. |
-| `02-ARITHMETIC-LIA-NIA-EUF-AND-NITPICK-BRIDGE-SPEC.md` | `SafeI64` -> `BigInt`/`SafeRat` promotion, proof-forest `QF_UF` congruence closure, `CAV'06` Dual Simplex with exact Farkas extraction, certified Branch-and-Bound/Gomory `QF_LIA`, `QF_NIA` (`npk_sdiv`/`npk_srem`), and Nitpick bridge. |
-| `03-BITWUZLA-GRADE-QFBV-ARRAYS-FP-AND-QUANTIFIERS-SPEC.md` | Alpha-canonical DAG hashing, 4-layer Bitwuzla-SPFD `QF_BV` (`tnum`+intervals, `n=1`-fixed `PropEngine`, AIG+Tseitin, `>=33`-bit CEGAR), `int2bv`/`bv2nat`, lazy `QF_ABV`, SymFPU `QF_FP` + `.t2.smt2`, and `E-matching`/`MBQI`. |
-| `04-BEYOND-Z3-ESBMC-LEAN-BMC-KINDUCTION-PDR-ALIVE2-SPEC.md` | `npkprove bmc` (`(MemObjId, offset)` memory + `k`-induction), NIKOS-seeded IC3/PDR with PLDI'24 sound MBP, `npkprove equiv` LLVM 20 poison/undef validator, and `nlean-bridge`. |
-| `05-VERIFICATION-ORACLES-AND-6-RUNG-TROPHY-LADDER.md` | Multi-oracle differential testing, Mariposa 4-perturbation stability gate, OpFuzz/STORM mutation fuzzer, and the 6-Rung Trophy Verification Ladder up to full Z3 retirement. |
-| `06-MASTER-GRANULAR-EXECUTION-PLAN.md` | `56` Work Packages (`WP-00`..`WP-55`), `16` Ports (`PORT-01`..`PORT-16`), `36` Acceptance Gates (`AT-01`..`AT-36`), 8 zero-collision parallel worker tracks (`Tracks A..H`), and single-writer schedule. |
-| `npkprove-contracts.schema.json` | JSON Schema Draft 2020-12 definitions for `ArbiterReportV1`, `ProofCertHeaderV1`, `WorkspaceConfigV1`, all 22 `ObKind` variants, `SmtLogic`, `SolverVerdict`, `CertFormat`, and `DiagSeverity`. |
-| `npkprove-workspace.toml` | Canonical toolchain, deterministic tick-budget, kernel-certification, and arbiter configuration manifest. |
-| `check_npkprove_plan.py` | Zero-dependency Python 3 (`-Werror -B`) offline verifier checking schemas, TOMLs, all `56` WPs, `0` parallel path collisions, `16` ports, `36` gates, and `.npk` Phase-0 seed parity. |
-| `phase0-seed/` | Live `npkc --extra-picky=no-wildx` + `NIKOS` (`SAFE`) verified Nitpick Phase-0 seed (`src/contracts/{handles,nitpick_obls,cdcl_types,bv_tnum,proof_kernel}.npk`, `src/npkprove_seed.npk`, `verify_seed.sh`). |
+## 2. Status
 
-## Verification Quickstart
-
-```bash
-python3 -Werror -B check_npkprove_plan.py
-bash phase0-seed/verify_seed.sh
-```
+This is a plan. Nothing in it is built. The counts and the protocol were read from Nitpick's committed manifests and source. Each lemma that's called "tried" was tried by a small program for all values of the range that's named; that finds a wrong lemma and proves none. What the plan says that Z3, NIKOS or Nitpick will do with `npkprove`'s code is a task with a gate, and not a result.

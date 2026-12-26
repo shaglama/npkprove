@@ -1,70 +1,94 @@
-# Spec 02 — Exact `BigInt`/`SafeRat`, `QF_UF`, Certified `QF_LIA`/`QF_NIA` & Nitpick Bridge
+# 02 — Exact Numbers, Functions, Integers, Products & Nitpick's Files
 
-## 1. Why Arithmetic Is Priority #1 for Nitpick
+## 1. Exact numbers
 
-As established in Spec 00, **`8,133` of `8,268` (`98.3%`)** encoded rows in `nitpick.obligations` and **`373` of `408` (`91.4%`)** rows in `runtime/npkrt.obligations` are integer arithmetic (`QF_LIA`, `QF_NIA`, `QF_UFLIA`), featuring:
-- Exact decimal `2^n` range guards up to **`4,096` bits** (`smt_writer.npk:pow2_dec`);
-- Truncating signed division and remainder helpers (`npk_sdiv`, `npk_srem`);
-- Loop termination (`decreases`), slice bounds (`0 <= idx < slice.len`), `limit` / `limit-subsume` contract implications, and `stack-depth` call-graph sums.
+- **Small:** a numerator and a denominator in `int64`, reduced, denominator positive, both between −2^62 and 2^62. Sums and products are made in `int128`, reduced and tested. If the result doesn't fit, the large form is used, and an `int64` never wraps.
+- **Large:** a sign and 32-bit limbs in one array, for whole numbers and pairs of them. The greatest common divisor is found by shifts and subtraction. A limit of 1,048,576 bits for one number; beyond it, `unknown`, reason `resource`.
+- A number knows which form it has by a tag of its own, and not by a denominator of 0.
+- For strict inequalities over `Real` a value is `q + e * delta` with `delta` a positive number smaller than any that matters. After a model is found, a real `delta` is worked out, so that the evaluator can test plain numbers.
+- The checker has its own code for whole numbers, small and slow (`src/kernel/int.npk`).
 
-`NPKProve` solves this workload with **zero floating-point Simplex rounding** (unlike GLPK/SOPLEX approximations) and **zero `libgmp` C dependency**.
+## 2. Functions and equality
 
-## 2. 3-Tier Exact Rational Arithmetic (`src/bigint/*`, `PORT-08`)
+- Terms `f(a, b)` are entries `(f, class of a, class of b)`. A table finds two entries that are equal after a merge. Classes are joined by size with a list of what was changed; undoing a level takes the list back. Paths aren't shortened, so there's nothing hidden to undo.
+- For each merge an edge says why: an assertion's literal, or two entries with equal arguments. The explanation of `a = b` walks the edges to where the two paths meet, and gives `trans` and `cong` steps. It's **an** explanation: every edge in it is needed for this path, and another path can be shorter.
+- Known answer: `a = b`, `f(a) != f(b)`: one `cong` step and one `rup`.
 
-1. **Tier-A Fast Path — Inline `SafeI64` / `SmallRat`**:
-   - Every rational scalar `q` is a 16-byte value `{ int64:num; int64:den; }`:
-     - When `den > 0`: **Inline `SmallRat`** representing `num / den` in lowest terms (`gcd(|num|, den) == 1`).
-     - Arithmetic (`add`, `sub`, `mul`, `div`, `cmp`) widens intermediates to `int128` inside Nitpick (`(a.num => int128) * (b.den => int128)`), checks if the reduced result fits in `[-2^62, 2^62 - 1]`, and returns inline with **zero heap traffic**. On `99%+` of Nitpick `overflow`/`bounds`/`terminate` rows, **not a single `BigInt` limb is allocated**!
-     - When `den == 0`: `num` holds a `BigRatId` index (`>= 1`) into the `Session` `BigInt` limb arena.
-2. **Tier-B Overflow Fallback — Arena `BigInt` & `BigRat`**:
-   - Magnitude stored in little-endian `uint32[]` limb slices inside an append-only scratch/epoch arena (`sign: int8`, `offset: uint32`, `len: uint32`), supporting arbitrary-precision decimals up to and beyond `4,096` bits (`128` `uint32` limbs).
-   - Exact GCD normalization uses **iterative Stein binary GCD** (`decreases` measure on bit-length sum), avoiding slow multi-word Euclidean division inside inner Simplex pivots.
+## 3. Real and integer linear questions
 
-## 3. Proof-Producing `QF_UF` Congruence Closure (`src/euf/*`, `PORT-09`)
+**Rows.** Each different sum in the question gets a name `s = sum a_j * x_j`; bounds are on names and variables only. The rows stay when the search goes back; bounds are taken back.
 
-1. **Curried Binary Application Graph + Flat Union-Find**:
-   - Arbitrary `k`-ary uninterpreted applications `f(t_1, ..., t_k)` are curried into binary `App(a, b)` nodes (`EufNodeId`), keeping signature table entries fixed-size (`16` bytes: `(rep(a), rep(b)) -> EufNodeId`).
-2. **Directed Proof-Forest `explain(u, v)` (Nieuwenhuis & Oliveras)**:
-   - Union-find merges compress `rep[]` for `O(alpha(n))` lookups, while a separate **uncompressed proof tree** stores exact oriented justification edges: either a direct literal `Lit` (`x = y` asserted on the SAT trail) or a `Congruence(App(a_1, b_1), App(a_2, b_2))` record.
-   - When a disequality `u != v` conflicts with `rep(u) == rep(v)`, an iterative Lowest Common Ancestor (`LCA`) worklist walks the proof forest, collects the minimal set of SAT trail equality literals, and emits **both** the DPLL(T) conflict clause and its `RULE_EUF_CONG` certificate for `npkprove-kernel`!
+**Finding a solution of the bounds** (Dutertre and de Moura). A basic variable outside its bounds is chosen, and with it a non-basic one in its row that can move the right way.
+- For the first 64 exchanges of a call the basic variable that's furthest out is chosen; after that Bland's rule for **both** choices: the smallest variable among the basic ones outside their bounds, and the smallest among the non-basic ones that can move. Bland's rule on both sides is what ends the walk; on one side it isn't enough.
+- An integer `x < c` is written as `x <= c - 1`, with `c` rounded up first.
 
-## 4. Certified Dual Simplex (`QF_LRA`) & Exact Integer Closure (`QF_LIA`, `PORT-10`)
+**A row that can't be mended is a refutation.** Say the basic `s` is below its lower bound `l`, and `s = sum A_j x_j`, where each `x_j` with `A_j > 0` is at its upper bound `u_j` and each with `A_j < 0` at its lower bound `l_j`. The `linear` step has these premises, brought to `<= 0`:
 
-### 4.1 Dutertre & de Moura (`CAV'06`) Dual Simplex (`src/arith/dual_simplex.npk`)
-- **Canonical Tableau Separation**:
-  - Every linear term `sum a_j x_j` is slack-named `s_i = sum a_j x_j` so **all bounds (`l_k <= v_k <= u_k`) live strictly on single variables** (basic `B` and non-basic `N`), and the tableau `s_i = sum_{j in N} A_{ij} x_j` remains invariant across incremental `(push)`/`(pop)` scopes!
-  - Strict inequalities `t < c` over `Int` normalize immediately to `t <= c - 1`; over `Real` (Tier-2 `.t2.smt2`), values use symbolic infinitesimals `Val = (q: SafeRat, eps: SafeRat)` (`q + eps * delta`), handled natively in `SafeRat` pairs.
-- **Anti-Cycling & Tick Accounting**:
-  - Uses steepest-slack basic variable selection for the first `64` pivots of a `check()`, switching deterministically to **Bland's smallest-`VarId` rule** thereafter so termination is mathematically guaranteed (`decreases` bounded by finite basis count, charging `1` tick per sparse row operation).
-- **Zero-Search Exact Farkas Certificate Extraction**:
-  - When basic variable `x_i` violates its upper bound (`val(x_i) > u_i`, or `val(x_i) < l_i`) and **no non-basic variable `x_j` in row `i` has slack to improve `x_i`**:
-    - Row `i` itself (`x_i - sum_{j in N} A_{ij} x_j = 0`) provides the **exact rational Farkas multipliers**!
-    - Specifically, setting `lambda_i = 1` on `x_i >= l_i` (or `-1` on `x_i <= u_i`) and `lambda_j = A_{ij}` across the active upper/lower bound literals of `x_j in N` yields `sum lambda_k * bound_k <=> 0 <= negative_slack`. Clearing denominators produces an integer `RULE_FARKAS` step verified in `O(row_nnz)` time by `npkprove-kernel`!
+| Premise | Multiplier |
+| :--- | :---: |
+| `l - s <= 0` | 1 |
+| `s - sum A_j x_j = 0` (the row) | 1 |
+| `x_j - u_j <= 0`, for `A_j > 0` | `A_j` |
+| `l_j - x_j <= 0`, for `A_j < 0` | `-A_j` |
 
-### 4.2 `QF_LIA` Integer Closure without Floating-Point Soundness Bugs (`src/arith/lia_cuts_bnb.npk`)
-1. **Row GCD Infeasibility Pre-Check (`lp.dio` Parity)**:
-   - For any equality row `sum_{k} c_k x_k = b` over integer variables (after clearing `SafeRat` denominators), compute `g = gcd(|c_1|, ..., |c_m|)`. If `g` does not divide `b`, emit a 1-step `RULE_LIA_CEIL_DIV` UNSAT certificate immediately!
-2. **Exact `SafeRat` Gomory Mixed-Integer Cuts + Branch-and-Bound**:
-   - When Simplex finds a rational model where integer variable `x_i` has fractional assignment `v_i = p / q` (`q > 1`):
-     - First check if row `i` contains only integer variables; if so, construct the **exact `SafeRat` fractional Gomory cut** (zero IEEE-754 float operations, eliminating the entire class of STORM Z3/cvc5 soundness bugs) and certify it via `RULE_FARKAS` + `RULE_LIA_CEIL_DIV` (`sum floor(A_{ij}) x_j <= floor(rhs)`).
-     - After `max_cuts_per_node = 8` (or large limb growth `> 256` bits), split via DPLL(T) **Theory Branch-and-Bound** lemma `(x_i <= floor(v_i)) \/ (x_i >= ceil(v_i))` (a tautology over `Int`, certified directly as an `Alethe-NPK` `lia_split` axiom!).
-3. **Difference-Logic (`QF_IDL`) Fast-Path (`src/arith/idl_bellman.npk`)**:
-   - Over `60%` of Nitpick's `bounds` and `terminate` obligations have purely difference-logic atoms (`x - y <= c`, `i < len`, `0 <= i`). When the parser detects `QF_IDL`, `NPKProve` runs a specialized Bellman-Ford / negative-cycle shortest-path detector first: any negative cycle `x_0 - x_1 <= c_1, ..., x_k - x_0 <= c_{k+1}` with `sum c_r < 0` yields `lambda = (1, 1, ..., 1)` (`RULE_FARKAS`) in microseconds without building a Simplex tableau!
+The multipliers of the inequalities are never negative. For an `s` above its upper bound the signs of the row and of the cases change. The row itself comes from the definitions of the names by adding multiples of them, so the solver keeps for each row which definitions it's made of, or works it out when it's needed. Both roads are tested, with negative `A_j`, strict bounds and 200-digit numbers.
 
-## 5. `QF_NIA` & Native `npk_sdiv` / `npk_srem` Lowering (`src/arith/nia_sdiv.npk`)
+**Integers.** When the solution has a fraction where an integer is due, in this order:
+1. **A row with only integer variables, fixed ones put in,** whose equality has coefficients with `g` not dividing the constant: `round` in both directions and `linear`. A row that's all zeros needs no rounding: `linear` alone.
+2. **Cuts.** A cut is a sum of premises with multipliers that aren't negative, followed by `round`. It's used only when the solver has those multipliers and the sum has integer coefficients over integer variables. The textbook's fractional cut in the names of the simplex is turned into this form by putting the bounds in; if that doesn't work out, the cut isn't used. At most 8 for a node, and none with numbers over 256 bits.
+3. **Split:** `x <= floor(v)` or `x >= floor(v) + 1`, the step `split`.
 
-Nitpick's `smt_writer.npk` emits nonlinear integer terms primarily for variable-by-variable multiplication (`x * y`) and truncating signed division/remainder (`npk_sdiv`, `npk_srem`):
-1. **Constant & Power-of-Two Exact Rewriting**: Multiplications/divisions by constants (including `4,096`-bit `2^n` range guards) lower directly to linear `QF_LIA` rows + exact floor/quotient constraints (`a = b * q + r`, `0 <= |r| < |b|`, sign-agreement with dividend `a`).
-2. **Incremental Linearization (cvc5 / MathSAT CEGAR Schema)**:
-   - Replace `m = x * y` with uninterpreted `UF` variable `m_xy` + eager zero/unit/sign axioms (`x = 0 => m_xy = 0`, `(x > 0 /\ y > 0) => m_xy > 0`).
-   - Whenever `QF_LIA` proposes a model `(x_0, y_0, m_0)` with `m_0 != x_0 * y_0`, refine via **exact tangent-plane lemmas** (`m_xy >= y_0 * x + x_0 * y - x_0 * y_0` on matching signs) and monotonicity lemmas.
-3. **Bounded-Width Bit-Blast Escalation**:
-   - Because Nitpick variables carry explicit type range assertions (`-2^63 <= x < 2^63`), if `QF_NIA` linearization exceeds `512` ticks and operand intervals fit within `<= 64` bits, `NPKProve` automatically dispatches the nonlinear cone to `PORT-11` (`QF_BV` carry-save multiplier/divider + `>=33`-bit CEGAR) with certified bit-blast equivalence!
+Splitting may go on forever where no bound holds a variable. The limit on ticks then gives `unknown`. So `QF_LIA` isn't decided completely here, and the documents don't say so.
 
-## 6. Drop-In Nitpick Bridge, `arbiter` & `.npk` Counterexample Explainer (`src/nitpick/*`, `PORT-06`)
+**Differences.** When all rows are `x - y <= c`, a search for a negative cycle comes first. Its proof is `linear` with all multipliers 1. Known answer: `x - y <= 0`, `y - x <= -1`.
 
-- **P-7 Drop-In `-smt2` Driver**: Matches `npkg/verify.npk` & `npkg/toolchain.npk` down to `-version` output format, `rlimit=<N>` -> `max_ticks = N`, `lp.dio=false` toggle, and strict 1-line-per-`(check-sat)` stdout.
-- **Native `npkprove nitpick <obls_dir>` & Source-Mapped Explainer**:
-  - Reads `index.txt` and all 12 columns of `rows.txt` (`idx, fn, file, line, col, kind, role, domain, tier, smt_file, label, detail`).
-  - Automatically pairs Tier-1 `NNNN.smt2` obligations that return `unknown`/`sat` on floating-point approximations with their Tier-2 `NNNN.t2.smt2` `Real`-interval twins (`npkg` Tier-2 parity).
-  - On any unproved `open` obligation (`sat` on `not <goal>`), strips internal SSA `.k` suffixes (`|i.3|` -> `i = 9223372036854775807`), highlights the exact `.npk` expression at `file:line:col`, and prints a concrete Nitpick contract suggestion (e.g., `requires (n < 9223372036854775807i64)` or `invariant (0i64 <= i && i <= buf.len)`).
+## 4. Integers and functions together
+
+Nitpick's `QF_UFLIA` and `QF_UFNIA` have functions with integer arguments and results. The two solvers share the integer terms that occur in both ("shared terms").
+
+- Each solver takes the equalities between shared terms that the other finds. Integers can also force an "either or", so exchange isn't enough: **for two shared terms with equal values in the integer solution, the search decides `t1 = t2` or `t1 < t2` or `t1 > t2`** before it says `sat`.
+- This is enough for integers with free functions, since both have infinite models of the needed kind. It isn't claimed for bits, which have finitely many values, or for the conversions between integers and bits. Those have their own link (doc 03 §5), and with them a `sat` stands only because the assignment is evaluated.
+- The model has a number for each integer, a truth value for each Boolean, and for each function a finite table and a value for everything else. Division by 0 is such a table too: the same dividend gives the same result.
+
+## 5. Products and Nitpick's division
+
+- A product with a constant is linear.
+- `x * y` is a new integer term `m` for the linear solver. If the solution has `m` different from `x * y`, a lemma that this solution breaks is added: zero (`x = 0` or `y = 0` exactly when `m = 0`), signs, `|m| >= |x|` for `y != 0`, and the four `product` steps at the present values of `x` and `y`. All are the `product` step with suitable `a` and `b`, or follow from it.
+- Known answer for the step: doc 01 §4.3. With the condition "on matching signs" of `x` and `y`, as an earlier text of this plan had it, `x = 3, y = 1` would have been lost at `a = b = 2`.
+- After 64 rounds: `unknown`. There's no complete method for products of integers, and a time limit doesn't make one.
+- **`npk_sdiv`, `npk_srem`.** The files define them with `define-fun`, by `ite` over `div`. They're expanded, and the steps for `div` and `mod` do the rest. The meaning is taken from the file and never assumed. The test has all pairs from −8 to 8 and says what's due for a divisor of 0 as the definition has it.
+- **Bits for bounded products** wait for Stage 3. When both factors have bounds from the question, the product has bounds too, in general twice as many bits; the width is worked out for each step of the calculation before anything is turned into bits.
+
+## 6. Nitpick's files
+
+**`-smt2`.** Files, words and lines as in doc 00 §1.2. Options are read as follows:
+
+| Option | |
+| :--- | :--- |
+| `rlimit=N` | Ticks for each question (doc 01 §3). 20,000,000 ticks aren't 20,000,000 of Z3's units. |
+| `smt.random_seed=N`, `sat.random_seed=N` | Accepted. There's no randomness in the first release, so they change nothing. |
+| `lp.dio=false` | Accepted, changes nothing. |
+| `timeout=`, `-T:`, `-t:` | Refused, as `npkg` refuses them |
+| Any other | Refused by name, exit 2 |
+
+A file with a command, sort or function that isn't supported: the questions that don't have it active are answered, the others are `unknown`. Text that isn't SMT-LIB: exit 2 and **no line at all** on standard output, so that nobody counts lines of a file that was read by half.
+
+**`--explain`'s commands**, for the one question of such a file, after its `(check-sat)` and before its `(pop)`: `(get-model)` after `sat`; `(get-unsat-core)` after `unsat`: the named assertions that the checked proof uses, which is enough for the refutation and maybe not the smallest set; `(get-info :reason-unknown)` after `unknown`. Each in the wrong place is an `(error "...")` line, as SMT-LIB says.
+
+**`arbiter`.** It reads `index.txt` and `rows.txt`, compares their counts, and answers every file. For each row it looks up the hash in the manifest:
+
+| `npkprove` | Manifest | Result |
+| :--- | :--- | :--- |
+| `unsat`, proof checked | `discharged` | agrees |
+| `sat`, evaluated | `open` | agrees |
+| `unsat`, proof checked | `open` | **contradiction**, exit 4 |
+| `sat`, evaluated | `discharged` | **contradiction**, exit 4: a run-time check was perhaps taken out wrongly |
+| `unknown` | anything | not decided, with the reason; counted |
+| `unsat` or `sat` | `budget` | decided more than Z3 did |
+| anything | hash isn't there | the manifest is of another program: error, exit 2 |
+
+A second question of a float row (`.t2.smt2`) counts only as `npkg` counts it: asked where the first was `unknown`, and only `unsat` means anything.
+
+A contradiction isn't blamed on anybody by the program. It writes the file cut down to that question, both answers, the proof or assignment, the versions and digests of all programs. Then a person looks: at the checker's rule, the evaluator, the reader, Z3, the encoder, and whether the two were really asked the same.
+
+**Rows without a question** (`unencoded`, `checker`, `stack-depth`) are counted and left alone.

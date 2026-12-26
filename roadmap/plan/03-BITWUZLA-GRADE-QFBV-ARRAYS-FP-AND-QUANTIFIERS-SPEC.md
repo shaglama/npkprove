@@ -1,59 +1,67 @@
-# Spec 03 — Bitwuzla-Grade 4-Layer `QF_BV`, `int2bv`/`bv2nat`, `QF_ABV`, `QF_FP` & Quantifiers
+# 03 — Terms, Bits, Floats, Arrays & Quantifiers
 
-## 1. Layer-0: Multi-Pass DAG Rewriter & Alpha-Canonical Structural Hashing (`src/smt2/*` & `src/bv/rewrite_rules.npk`)
+§1 belongs to the first release. §2 to §5 are Stage 3, §6 to §8 Stage 4.
 
-1. **Maximal-Sharing Hash-Consed Term DAG (`TermId`)**:
-   - Every sort (`Bool`, `Int`, `Real`, `BitVec(W)`, `FloatingPoint(E, S)`, `Array(I, V)`, `UF`) and every term node is hash-consed in a flat `Session` table (`0` duplicate subtrees, `O(1)` structural syntactic equality `t1.i == t2.i`).
-2. **200+ Bitwuzla-Class Algebraic & Bit-Slice Normalization Rules**:
-   - Concat/extract flattening (`extract(hi, lo, concat(a, b))`), slice merging, two's-complement subtraction/negation canonicalization (`bvsub(a, b)` -> `bvadd(a, bvadd(bvnot(b), 1))`), idempotence/absorption, shift-by-constant slicing, and equality bit-splitting.
-   - **Proof-Producing Rewrites**: Every rewrite rule `t -> t'` emits a compact `Alethe-NPK` rewrite tag (or small local bit-blast equivalence check on non-trivial algebraic identities) so **the original unrewritten input AST remains anchored to the final `LRAT` proof and `sat` model audit**.
-3. **Alpha-Canonical Ordering (`--canonicalize`)**:
-   - Commutative operators (`and`, `or`, `xor`, `=`, `+`, `*`, `bvadd`, `bvmul`, `bvand`, `bvor`, `bvxor`) sort their operand `TermId`s by a **symbol-name-independent structural Merkle digest** (computed from operator opcodes, bit-widths, constants, and De Bruijn/first-occurrence DFS indices rather than raw identifier strings!). Renaming `|x.1|` to `|foo.99|` or permuting independent top-level assertions yields the **exact same canonical DAG and CDCL variable numbering**, eliminating Mariposa instability by construction.
+## 1. Terms
 
-## 2. Layer-1: `Bitwuzla-SPFD` (2026) Known-Bits (`tnum`) + Wrapped Interval Domain Propagation (`src/bv/spfd_tnum.npk`)
+### 1.1 One table, and few changes
 
-Inspired by `Bitwuzla-SPFD` ([Zenodo 2026](https://zenodo.org/records/20637194)) and the eBPF Linux kernel verifier's formalized tristate numbers (`tnum`, [Vishwanathan et al.](https://par.nsf.gov/servlets/purl/10651960)):
-- Every bit-vector term `t` of width `W` carries a product abstract domain `D(t) = (Tnum(W), UnsignedInterval[u_lo, u_hi], SignedInterval[s_lo, s_hi])`:
-  - `Tnum(W)`: `(val, mask)` satisfying invariant `(val & mask) == 0` (`mask[i] = 1` means bit `i` is unknown; `mask[i] = 0` means bit `i` is known equal to `val[i]`). Phase-0 seed `src/contracts/bv_tnum.npk` already implements and NIKOS-verifies `Tnum64` (`tnum_and`, `tnum_or`, `tnum_xor`, `tnum_contains`, `tnum_well_formed`), generalized in `WP-32` to limb-sliced `TnumW` up to `4,096` bits.
-- **Bidirectional Worklist Fixpoint (Bounded by Monotonic Bit-Knowledge Measure)**:
-  - Runs forward (leaves -> asserted roots `true`) and backward (asserted `true`/`false` roots -> leaves) transfer functions across `bvand`, `bvor`, `bvxor`, `bvadd`, `bvshl`, `bvlshr`, `bvashr`, `bvult`, `bvslt`, `=`, `extract`, `concat`, `zero_extend`, and `sign_extend`.
-  - **Termination Guarantee**: Every worklist update either clears at least one `mask` bit (`popcount(mask)` strictly decreases) or tightens `[lo, hi]`, capped at `max_spfd_passes = 8` so `TickBudget` cost is strictly linear in DAG size!
-  - **Payoff**: Any bit with `mask[i] = 0` collapses to a constant wire (`TRUE` or `FALSE`) before AIG construction, routinely shrinking Nitpick shift/mask/cast AIGs by `40%–75%`; any domain collapse (`u_lo > u_hi` or `(val & mask) != 0` conflict) detects `unsat` before SAT even starts!
+Equal terms are one entry. The term as it was read is kept for the evaluator. A change of a term before solving is a **rule of a closed list**, with a number, its exact meaning in one line, and a test that tries it on all values of small widths or a range of integers. The checker knows the same list and does the change itself (`rewrite` in doc 01 §4.2). The first release has about 30 rules: constants worked out, `true` and `false` in `and`, `or`, `ite`; `not not`; sums and multiples brought to one form; `let` and `define-fun` opened. Rules for bits come with Stage 3. A rule that the checker doesn't have isn't used.
 
-## 3. Layer-2: `PropEngine` Local Search with Width-1 (`n = 1`) Soundness Fix (`src/bv/prop_ic_n1.npk` & `prop_search.npk`)
+### 1.2 Names and order
 
-Before paying the memory cost of bit-blasting wide multipliers or shifters on satisfiable (counterexample-bearing!) obligations, `NPKProve` runs a Tick-budgeted burst (`50,000` ticks) of Niemetz & Preiner's **Propagation-Based Local Search** (`PropEngine`, [FMCAD'20](https://cs.stanford.edu/~niemetz/publications/2020/NiemetzPreiner-FMCAD20.pdf)):
-- Maintains a full concrete bit-vector assignment `alpha` over all inputs and evaluates the DAG bottom-up.
-- Picks an unsatisfied root assertion, walks top-down selecting a child input `x` and target value `t`, and computes a deterministic/PRNG-seeded inverse value for `x` whenever the operator's **Invertibility Condition (`IC`)** holds (falling back to Essential Input / consistent value moves otherwise).
-- **Mandatory Width-1 (`n = 1`) IC Fix**: Incorporates **Truong et al.'s ([EasyChair MjQR](https://easychair.org/publications/paper/MjQR/open)) formal width-1 corrections** for the 3 published FMCAD'20 ICs (`bvashr` / signed overflow corner cases where `bit_width == 1` collapses `sign_bit == lsb`), ensuring `PropEngine` never stalls or mis-routes on `1`-bit `BitVec(1)` predicates!
-- Because `PropEngine` is purely a **model finder**, every candidate model it discovers is immediately audited on the unrewritten AST (`PORT-13`) and returned as a 100% sound `sat` counterexample in sub-millisecond time!
+Solving shouldn't depend on names, or on the order of assertions. How far that's true is measured (doc 05 §3), and only this much is promised:
 
-## 4. Layer-3 & Layer-4: Hash-Consed AIG + Tseitin CNF + `>=33`-Bit CEGAR (`src/bv/aig_dag.npk`, `tseitin_cnf.npk`, `cegar_wide.npk`)
+- **Names:** the solver works with numbers given by position in the file and never compares names. So renaming changes nothing: not the answer, the trace or the ticks. That's tested as an equality.
+- **Order:** with `--canonicalize` the assertions and the arguments of commutative operators are sorted by a digest of their structure, in which a variable counts by how it's used and not by its name or number: three rounds in which each variable's digest is made anew from the digests of the terms that it's in. Equal digests are compared by structure, and if they're still equal the file's order decides. So for questions with two parts of the same shape, order can still change the trace. Numbering variables by first visit alone wouldn't do: `P(a)`, `Q(b)` and `Q(b)`, `P(a)` give `a` and `b` different numbers.
 
-1. **Layer-3 — And-Inverter Graph (`AIG`) & Polarity-Aware Tseitin Encoding**:
-   - All remaining unknown bits lower into a compact `AigId` table (`(id << 1) | inv_bit`, 2-input `AND` nodes with structural hashing + 2-level local truth-table canonization).
-   - Adders use ripple-carry (`W <= 16`) / Brent-Kung prefix carry (`W > 16`); shifters use logarithmic barrel MUX cascades; small multipliers (`W <= 32`) use Wallace/carry-save adder trees with `Tnum` constant-bit pruning.
-   - **Plaisted-Greenbaum Polarity Optimization**: Gate variables appearing with only positive (or only negative) polarity in the assertion cone emit `2` (or `1`) CNF clauses instead of `3`, while emitting exact `RULE_BV_BLAST` definitions for `npkprove-kernel`.
-2. **Layer-4 — Bitwuzla-2025 `>=33`-Bit Lazy `bvmul`/`bvudiv`/`bvurem` CEGAR ([CAV'24](https://bitwuzla.github.io/data/NiemetzPZ-CAV24.pdf), [SMT-COMP'25](https://bitwuzla.github.io/data/smtcomp2025/paper.pdf))**:
-   - Eagerly bit-blasting a `64`-bit multiplier/divider emits `~12,000–25,000` clauses even when simple algebraic properties refute the obligation.
-   - For any `bvmul`, `bvudiv`, `bvsdiv`, `bvurem`, or `bvsrem` of width `W >= 33`:
-     1. Replace the operator initially with an uninterpreted `BitVec(W)` skeleton + lightweight eager lemmas (zero/one/minus-one identities, power-of-two exact shift equivalence, `urem(x, y) <u y`, LSB parity, and interval/MSB overflow bounds).
-     2. If CDCL+EUF finds `unsat`, we win immediately with `< 2%` of the clauses!
-     3. If CDCL proposes a model where `op(val(x), val(y)) != val(res)`, refine incrementally via targeted tangent/interval/bitwise-column lemmas (`<= 4` rounds), escalating to full bit-blasting of **only that violated operator node** if still spurious.
+The option is off in `-smt2` and `arbiter` until it's measured.
 
-## 5. Native `(_ int2bv W)` & `bv2nat` Bridge for Nitpick `(set-logic ALL)` (`src/bv/int_bv_bridge.npk`)
+## 2. Bits: from terms to gates
 
-To discharge all `135` `nitpick.obligations` and `16` `npkrt.obligations` bitwise rows natively:
-- Whenever `(_ int2bv W) x` or `(bv2nat b)` appears:
-  - Allocate `W` Boolean bit variables `b_0 .. b_{W-1}` representing `b`, and link them directly to the `QF_LIA` Simplex variable `x_nat` via the exact linear linking equation `x_nat = sum_{k=0}^{W-1} 2^k * bit_to_int(b_k)` (`0 <= bit_to_int(b_k) <= 1`), plus modular wrap `x - x_nat = 2^W * q` when `x` is not already range-constrained to `[0, 2^W - 1]`!
-  - Special-case optimization: in `95%+` of Nitpick `(set-logic ALL)` obligations, `smt_writer.npk` already asserts `0 <= x < 2^W` (or `-2^{W-1} <= x < 2^{W-1}`), so `q = 0` (or `q in {-1, 0}`) is proved at Layer-1 by `SafeRat` bound inspection without adding an unrestricted quotient variable!
+Each term of width W becomes W Booleans, and each operation its gates: `and`, `or`, `not`, `xor`; ripple-carry sums; shifts by stages; products and quotients by rows. Both directions of each gate are in the clauses, so any part of the proof may use either. A step `bit` in the proof is one clause of one gate, from a closed list that's tried on all inputs.
 
-## 6. Companion Theories: Lazy `QF_ABV` Arrays, SymFPU `QF_FP` & Quantifiers (`PORT-12`)
+Meaning, by SMT-LIB: `bvudiv x 0` is all ones; `bvurem x 0` is `x`; `bvsdiv x 0` is 1 for negative `x` and all ones otherwise; `bvsrem x 0` is `x`; a shift by W or more gives 0, or all copies of the sign for `bvashr`.
 
-1. **`QF_ABV` / `QF_AUFLIA` Lazy Arrays ([Brummayer & Biere, JSAT'09](https://cca.informatik.uni-freiburg.de/papers/BrummayerBiere-JSAT09.pdf))**:
-   - Eagerly asserts `ROW1` (`select(store(a, i, v), i) = v`).
-   - Lazily checks array write chains against read indices on candidate models, instantiating `ROW2` (`i = j \/ select(store(a, i, v), j) = select(a, j)`) and `EXT` (`a = b \/ select(a, k_{ab}) != select(b, k_{ab})`) on demand—each verified syntactically by `RULE_ARRAY_AX` in `npkprove-kernel`.
-2. **`QF_FP` IEEE-754 Engine ([SymFPU, TACAS'19](https://ora.ox.ac.uk/objects/uuid:605b2822-0e13-4400-a374-aab6df296ea3/files/m50dba2bc2e9b3fa7c6a7474f02700eb2)) + Nitpick `.t2.smt2` `fp.to_real`**:
-   - Lowers `Float32` (`8, 24`) and `Float64` (`11, 53`) operations (`fp.add`, `fp.sub`, `fp.mul`, `fp.div`, `fp.rem`, `fp.fma`, `fp.sqrt`, `fp.leq`, `fp.eq`, `fp.isNaN`, `fp.isInfinite`, all 5 rounding modes `RNE`/`RNA`/`RTP`/`RTN`/`RTZ`) into unpacked `(isNaN, isInf, isZero, sign, signed_exp_bv, normalized_sig_bv)` bit-vector circuits compiled straight into Layer-3 AIGs, **plus** exact `fp.to_real` dyadic rational decomposition (`(-1)^s * sig * 2^{exp - p + 1}`) into `QF_LRA` Simplex so all `14` `@fmod`/`@fmodf` `runtime/npkrt.obligations` rows discharge cleanly!
-3. **Quantifiers (`forall` / `exists`) for `nlean` & Loop Invariants (`src/theories/ematch_mbqi.npk`)**:
-   - Two-stage engine: (a) **Proof-producing `E-matching`** over multi-triggers indexed in the `QF_UF` congruence graph (`PORT-09`), and (b) **Model-Based Quantifier Instantiation (`MBQI`)** fixing a candidate ground model for `UF`/arrays and solving the negated body `(exists x. not phi[M, x])` to synthesize counterexample ground witnesses until convergence or `TickBudget` exhaustion.
+## 3. Known bits and ranges
+
+For each term: which bits are known, an unsigned range and a signed range, each with low <= high, and **a separate mark for "impossible"**. A range that goes over the end isn't kept as low > high; it's widened to everything. So low > high never means two things.
+
+Passes go from arguments to results and back until nothing changes, at most 8 times over the terms that changed; the ticks count bits and edges. A known bit used in the search has to come with its proof: the pass asks for it by unit propagation on the gates, and a bit that isn't found that way isn't used. This makes the pass weaker and keeps it honest.
+
+## 4. Wide products and quotients
+
+Gates for a product of 64 bits are thousands of clauses. For `bvmul`, `bvudiv`, `bvurem`, `bvsdiv` and `bvsrem` of width 33 and more, the result is first a free variable with facts, and the gates of one operation are added when a solution is wrong there. "Refuted without the gates" is right only if every fact holds of the true operation, zero and signs included. These are the facts, for all widths W >= 1:
+
+| Operation | Facts |
+| :--- | :--- |
+| `q = bvudiv x y`, `r = bvurem x y` | `y = 0`: `q` is all ones, `r = x`. `y != 0`: `r < y`, `q <= x`, `q * y + r = x`. Always `r <= x`. |
+| the same with constant `y = 2^k` | `q = x >> k`, `r` = the low k bits of `x` |
+| `Q = bvsdiv x y`, `R = bvsrem x y` | `y = 0`: `R = x`, `Q` as in §2. `y != 0`: `Q * y + R = x` mod 2^W, abs(R) < abs(y), `R` is 0 or has `x`'s sign |
+| the same with constant `y = 2^k`, `0 < k < W - 1` | `Q = (x + ((x >>s (W-1)) >>u (W-k))) >>s k`. **Not** `x >>s k`: for −3 and 2 that gives −2, and the quotient is −1. |
+| `bvmul x y` | zero, one, minus one; `y = 2^k` is a shift; the lowest bit is the product of the lowest bits |
+
+All of them were tried for each pair of values with widths 1 to 6, 5,460 pairs: none failed. The package repeats this, and tries widths 32, 33 and 64 at the ends (0, 1, −1, the least and greatest value) and at random. In the proof a fact is a consequence of gates: the checker gets the gates' clauses and `rup` steps for small widths, and for wide ones a rule of its own with this table as its content.
+
+## 5. Between integers and bits
+
+`((_ int2bv W) x)` is `x mod 2^W`, for negative `x` too: −1 with W = 4 is 15, and 17 is 1. `(bv2nat b)` is the unsigned value.
+
+The link for `v = bv2nat(b)`: `v = sum 2^k * t_k` with an integer `t_k` for each bit `b_k`, and for each: (`b_k` or `t_k <= 0`), (not `b_k` or `t_k >= 1`), `0 <= t_k <= 1`. **The two middle clauses matter**: with the limits alone, `t_k` could be 1 while `b_k` is false. For `int2bv`: `x = v + 2^W * q` with an integer `q`, and `q` drops out when the bounds of `x` allow only one value.
+
+In Nitpick's manifest 133 to 135 rows are of this kind, and about four in ten of them were answered `sat`.
+
+## 6. Floats
+
+- Stage 4 takes `Float32` and `Float64` apart into gates: class, sign, exponent, significand with one leading digit, for the operations that Nitpick's encoder writes. Each is compared with the machine's own result and with an exact calculation in Python, at all rounding modes used, for subnormals, both zeros, infinities and NaN.
+- **`fp.to_real`.** For a finite `x` it's an exact number, for both zeros it's 0, and for infinities and NaN SMT-LIB doesn't say what it is: it's treated as an unknown that's the same for the same argument. For a symbolic `x` it's a product of an unknown significand and an unknown power of two, and so **no linear expression**. The linear solver may use only: bounds that follow from the class and the range of the exponent, and that `x <= y` for finite floats goes with `<=` of the reals. A question that needs more is `unknown`. Case by case over the exponents is possible where the question leaves few of them.
+- **`fmod` isn't `fp.rem`.** For 3 and 2, C's `fmod` is 1 and SMT-LIB's `fp.rem` is −1, because it rounds the quotient to the nearest even number. Which one a question means is what its text says; nothing is replaced by the other.
+- The second questions (`.t2.smt2`) are about reals with products and squares. Their form is Nitpick's to answer for. Here they're real arithmetic with the `product` step, and mostly `unknown` at first.
+
+## 7. Arrays
+
+Nitpick's questions have none, so this waits for a user. The rules are: reading what was written; reading elsewhere; and for `a != b` a **new** constant `k` with `a[k] != b[k]`. New means that it occurs nowhere before in the proof. A clause of this kind about an index that already occurs would be false for arrays that differ somewhere else.
+
+## 8. Quantifiers
+
+Nitpick's questions have none. When a user needs them: an instance of a `forall` is a consequence of it, with the terms named; an `exists` gets a new function of the variables around it, once. `unsat` can come from instances. `sat` under a quantifier is printed only for a finite domain that was tried in full; else `unknown`.
